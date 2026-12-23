@@ -14,7 +14,7 @@ const KEATS_SCRIPT: &str = include_str!("../keats/keats.py");
 const GMAIL_PROMPT: &str = include_str!("../prompts/gmail.md");
 const GMAIL_SCHEMA: &str = r#"{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["thread_id","company","kind","title","status"],"properties":{"thread_id":{"type":"string"},"company":{"type":"string"},"kind":{"enum":["OA","assessment","interview"]},"title":{"type":"string"},"deadline":{"type":["string","null"]},"url":{"type":["string","null"]},"status":{"enum":["pending","done","rejected"]}}}}}}"#;
 const COURSEWORK_PROMPT: &str = include_str!("../prompts/coursework.md");
-const COURSEWORK_SCHEMA: &str = r#"{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["module","kind","title"],"properties":{"module":{"type":"string"},"kind":{"enum":["coursework","task","viva","demo","presentation","test","exam","session"]},"title":{"type":"string"},"weight":{"type":["string","null"]},"due":{"type":["string","null"]},"note":{"type":["string","null"]}}}}}}"#;
+const COURSEWORK_SCHEMA: &str = r#"{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["module","kind","title"],"properties":{"module":{"type":"string"},"kind":{"enum":["coursework","task","viva","demo","presentation","test","exam","session"]},"title":{"type":"string"},"weight":{"type":["string","null"]},"due":{"type":["string","null"]},"note":{"type":["string","null"]},"source":{"type":["string","null"]}}}}}}"#;
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn lock_held() -> bool {

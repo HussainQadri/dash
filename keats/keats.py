@@ -21,7 +21,9 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 
 SITE = "https://keats.kcl.ac.uk"
@@ -374,58 +376,137 @@ def assessment_text(sections):
 
 # How far back announcements and replies are read for things to do or attend
 NOTICE_DAYS = 120
-# Q&A replies worth reading for dates; announcements are all read, since there's
-# no telling what a module will call its viva
-REPLY_WORDS = re.compile(
-    r"\b\d{1,2}(st|nd|rd|th)? (of )?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
-    r"|\b(mon|tues|wednes|thurs|fri)day\b|\b\d{1,2}/\d{1,2}\b"
-    r"|\b(viva|oral|demonstration|presentation|exam|class test|deadline|slot)s?\b", re.I)
-# Files that may allocate people to times
-SLOT_FILES = re.compile(r"slot|viva|demonstration|presentation|schedule|allocation|rota\b|sign.?up", re.I)
+MONTH = (r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?"
+         r"|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b")
+DATE = re.compile(rf"\b\d{{1,2}}(?:st|nd|rd|th)?,? (?:of )?{MONTH}|\b{MONTH},? \d{{1,2}}(?:st|nd|rd|th)?\b"
+                  r"|\b(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\b\d{1,2}[/.]\d{1,2}[/.](?:20)?\d\d\b"
+                  r"|\b20\d\d-\d\d-\d\d\b", re.I)
+# Q&A replies worth reading; announcements are all read, since there's no telling
+# what a module will call its viva
+REPLY_WORDS = re.compile(DATE.pattern + r"|\b\d{1,2}/\d{1,2}\b"
+                         r"|\b(?:viva|oral|demonstration|presentation|seminar|exam|class test|deadline|slot)s?\b", re.I)
+# Dates that say nothing about what's due, on every page of some modules' guides
+STAMP = re.compile(r"last (?:updated|modified|revised)|\breceived\b.*\bread\b|©|copyright", re.I)
 # Candidate numbers (AH12345), K-numbers and student numbers
 PERSON_ID = re.compile(r"\b(?:[A-Z]{1,2}\d{5}|[kK]?\d{7,8})\b")
-DAY = re.compile(r"\b(?:mon|tues|wednes|thurs|fri|satur|sun)day,? \d{1,2}(?:st|nd|rd|th)? [a-z]+", re.I)
+DAY = re.compile(rf"\b(?:mon|tues|wednes|thurs|fri|satur|sun)day,? \d{{1,2}}(?:st|nd|rd|th)? {MONTH}"
+                 rf"|\b\d{{1,2}}(?:st|nd|rd|th)? {MONTH}|\b\d{{1,2}}/\d{{1,2}}/(?:20)?\d\d\b", re.I)
+# A document with more dated lines than this is a table of people or slots
+ROSTER_LINES = 40
 
 
-def my_ids(info):
-    """Everything a slot list might identify the user by, upper-cased."""
+def about_me(info, groups):
+    """What a document might identify the user by: (exact ids, name and team pattern)."""
     user = info.get("username") or ""
-    ids = {user, user.lstrip("kK")}
+    ids = {user.upper(), user.lstrip("kK").upper()}
     if CANDIDATE_FILE.exists():
-        ids.add(CANDIDATE_FILE.read_text().strip())
-    return {i.upper() for i in ids if i}
+        ids.add(CANDIDATE_FILE.read_text().strip().upper())
+    first, last = (info.get("firstname") or "").strip(), (info.get("lastname") or "").strip()
+    names = [rf"{re.escape(first)}\s+{re.escape(last)}", rf"{re.escape(last)},?\s+{re.escape(first)}"] if first and last else []
+    names += [re.escape(g) for g in groups if len(g) > 3]
+    return ids - {""}, re.compile(rf"\b(?:{'|'.join(names)})\b", re.I) if names else None
 
 
-def slot_text(course, sections, ids):
-    """Slot lists currently on the course page, cut down to the parts about
-    everyone plus the user's own row. Other people's rows are never kept."""
+def xlsx_rows(z):
+    """Each sheet row as "a | b | c", with Excel's day numbers turned into dates."""
+    def text(xml):
+        return html.unescape("".join(re.findall(r"<t[^>]*>([^<]*)</t>", xml)))
+    names = z.namelist()
+    shared = [text(x) for x in re.findall(r"<si>([\s\S]*?)</si>", z.read("xl/sharedStrings.xml").decode())] \
+        if "xl/sharedStrings.xml" in names else []
+    for sheet in sorted(n for n in names if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)):
+        for row in re.findall(r"<row[^>]*>([\s\S]*?)</row>", z.read(sheet).decode()):
+            cells = []
+            for attrs, body in re.findall(r"<c\b([^>]*[^/])>([\s\S]*?)</c>", row):
+                v = re.search(r"<v>([^<]*)</v>", body)
+                if 't="s"' in attrs and v:
+                    cells.append(shared[int(v.group(1))])
+                elif 't="inlineStr"' in attrs or not v:
+                    cells.append(text(body))
+                else:
+                    n = v.group(1)
+                    try:
+                        x = float(n)
+                    except ValueError:
+                        x = 0
+                    if 45500 <= x < 48000:  # mid-2024 to 2031
+                        d = datetime(1899, 12, 30) + timedelta(minutes=round(x * 1440))
+                        n = d.strftime("%a %d %B %Y %H:%M" if x % 1 else "%a %d %B %Y")
+                    elif 0 < x < 1 and "s=" in attrs:
+                        n = f"{round(x * 1440) // 60:02d}:{round(x * 1440) % 60:02d}"
+                    cells.append(n)
+            yield " | ".join(c.strip() for c in cells if c.strip())
+
+
+def document_lines(path):
+    """A document's text as tidy lines, or [] for types that aren't documents."""
+    kind = path.suffix.lower()
+    if kind == ".pdf":
+        text = subprocess.run(["pdftotext", "-layout", str(path), "-"], check=True, timeout=60,
+                              capture_output=True).stdout.decode("utf-8", "replace")
+    elif kind in (".docx", ".pptx", ".xlsx"):
+        with zipfile.ZipFile(path) as z:
+            if kind == ".xlsx":
+                text = "\n".join(xlsx_rows(z))
+            else:
+                parts = ["word/document.xml"] if kind == ".docx" else \
+                    sorted(n for n in z.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n))
+                xml = "\n".join(z.read(n).decode("utf-8", "replace") for n in parts)
+                # A table row stays on one line
+                xml = re.sub(r"<(w|a):tr\b[\s\S]*?</\1:tr>",
+                             lambda m: re.sub(r"</(?:w|a):tc>", " | ", re.sub(r"</(?:w|a):p>", " ", m.group(0))) + "\n", xml)
+                text = html.unescape(re.sub(r"<[^>]+>", "", re.sub(r"</(?:w|a):p>|<(?:w|a):br/>", "\n", xml)))
+    elif kind in (".html", ".htm"):
+        text = table_text(path.read_text(errors="replace"))
+    elif kind in (".csv", ".txt", ".md"):
+        text = path.read_text(errors="replace")
+    else:
+        return []
+    return [re.sub(r"\s{2,}", " | ", l.strip()) for l in text.splitlines() if l.strip()]
+
+
+def document_text(course, sections, me):
+    """The parts of a course's current documents that may hold a date for the
+    user: dated lines with their neighbours, and lines naming the user or their
+    team. In a table of people only the user's own row is kept."""
+    ids, names = me
+    docs = [(m, rel, files_root(course) / rel) for m, _, rel in course_files(sections)]
+    docs = [d for d in docs if d[2].exists()]
+
+    def read(doc):
+        try:
+            return document_lines(doc[2])
+        except Exception as e:
+            print(f"  ! can't read {doc[1]}: {e}", file=sys.stderr)
+            return []
+    with ThreadPoolExecutor(4) as pool:
+        texts = list(pool.map(read, docs))
+
     out = []
-    for m, f, rel in course_files(sections):
-        path = files_root(course) / rel
-        if not SLOT_FILES.search(f"{m['name']} {f['filename']}") or not path.exists():
+    for (m, rel, path), lines in zip(docs, texts):
+        dated = [i for i, l in enumerate(lines) if DATE.search(l) and not STAMP.search(l)]
+        people = sum(bool(PERSON_ID.search(l)) for l in lines)
+        mine = [i for i, l in enumerate(lines) if ids & {x.upper() for x in PERSON_ID.findall(l)}
+                or (names and names.search(l))]
+        roster = people >= 3 or len(dated) > ROSTER_LINES
+        if not dated and not (roster and mine):
             continue
-        if path.suffix.lower() == ".pdf":
-            try:
-                text = subprocess.run(["pdftotext", "-layout", str(path), "-"], check=True,
-                                      capture_output=True).stdout.decode("utf-8", "replace")
-            except (OSError, subprocess.CalledProcessError) as e:
-                print(f"  ! can't read {rel}: {e}", file=sys.stderr)
-                continue
-        elif path.suffix.lower() in (".csv", ".txt"):
-            text = path.read_text(errors="replace")
+        part = [f"[document] {html.unescape(m['name'])} ({path.name})"]
+        if roster:
+            # Whatever isn't a row: the room, instructions and column names
+            part += list(dict.fromkeys(l for i, l in enumerate(lines)
+                                       if not PERSON_ID.search(l) and i not in dated and i not in mine))[:15]
+            if mine:
+                part += ["THE USER'S OWN SLOT:"] + [lines[i] for i in mine[:5]]
+            else:
+                days = dict.fromkeys(d.group(0) for i in dated for d in DAY.finditer(lines[i]))
+                part.append(f"A table of people or slots; the user's own row was not found. Days in it: {', '.join(days) or 'not stated'}")
         else:
-            continue
-        lines = [re.sub(r"\s{2,}", " | ", l.strip()) for l in text.splitlines() if l.strip()]
-        mine = [l for l in lines if ids & {i.upper() for i in PERSON_ID.findall(l)}]
-        shared = list(dict.fromkeys(l for l in lines if not PERSON_ID.search(l)))
-        if len(shared) == len(lines) and "slot" not in f"{m['name']} {f['filename']}".lower():
-            continue  # nobody is allocated anything: slides, most likely
-        part = [f"[slot list] {html.unescape(m['name'])}", "\n".join(shared)[:3000]]
-        if mine:
-            part += ["THE USER'S OWN SLOT:"] + mine
-        elif len(shared) < len(lines):
-            days = ", ".join(dict.fromkeys(d.group(0) for l in lines for d in DAY.finditer(l)))
-            part.append(f"The user's own row was not found. Days with slots: {days or 'not stated'}")
+            keep = sorted({j for i in dated for j in range(max(0, i - 2), min(len(lines), i + 3))})
+            for n, j in enumerate(keep):
+                if n and j != keep[n - 1] + 1:
+                    part.append("…")
+                part.append(("(names the user or their team) " if j in mine else "") + lines[j][:400])
         out.append("\n".join(part))
     return out
 
@@ -542,8 +623,7 @@ def main():
                          f"{SITE}/mod/forum/discuss.php?d={disc['discussion']}"))
 
     # Per-course materials
-    overflow_forums, new_files, assessments, slots = [], [], {}, {}
-    ids_of_user = my_ids(info)
+    overflow_forums, new_files, assessments, documents = [], [], {}, {}
     for c in courses:
         print(f"  {c['shortname']}")
         sections = try_call("core_course_get_contents", courseid=c["id"]) or []
@@ -571,7 +651,10 @@ def main():
         if MODULE_CODE.fullmatch(course_label(c)):
             for rel in download_course_files(c, sections):
                 new_files.append((c["fullname"], rel))
-            slots[c["id"]] = slot_text(c, sections, ids_of_user)
+            groups = try_call("core_group_get_course_user_groups", courseid=c["id"], userid=info["userid"]) or {}
+            teams = [html.unescape(g["name"]) for g in groups.get("groups", [])]
+            documents[c["id"]] = ([f"The user's team or group: {', '.join(teams)}"] if teams else []) \
+                + document_text(c, sections, about_me(info, teams))
 
     # Moodleoverflow Q&A forums (needs a browser session cookie)
     discussions, forum_note = [], None
@@ -589,10 +672,11 @@ def main():
     if forum_note:
         print(f"  ! Q&A forums {forum_note}", file=sys.stderr)
 
-    # Vivas, demonstrations, tests and sign-ups are often only announced, never in
-    # the assessment tables, so notices are added to the text deadlines are read from.
+    # Vivas, seminars, milestones and sign-ups are often only in an announcement or
+    # inside a document, never in the assessment tables, so those are added to the
+    # text deadlines are read from.
     for c in courses:
-        parts = slots.get(c["id"], []) + notice_text(
+        parts = documents.get(c["id"], []) + notice_text(
             posts.get(c["id"], []), [d for d in discussions if d["course"] == c["fullname"]],
             now - NOTICE_DAYS * 86400)
         if parts:

@@ -234,6 +234,9 @@ pub struct CourseworkItem {
     pub due: Option<String>,
     #[serde(default)]
     pub note: Option<String>,
+    /// Where the date was found, to check it by: "announcement 10 Dec", a file name.
+    #[serde(default)]
+    pub source: Option<String>,
     #[serde(default)]
     pub url: String,
 }
@@ -257,7 +260,12 @@ impl CourseworkItem {
             title,
             due: self.due.as_deref().and_then(parse_deadline),
             url: self.url.clone(),
-            note: self.note.clone().unwrap_or_default(),
+            note: [self.note.clone(), self.source.as_ref().map(|s| format!("from {s}"))]
+                .into_iter()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · "),
             pending: true,
             ..Default::default()
         };
