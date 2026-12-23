@@ -15,6 +15,7 @@ import html
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -26,6 +27,8 @@ from pathlib import Path
 SITE = "https://keats.kcl.ac.uk"
 TOKEN_FILE = Path.home() / ".config/keats/token"
 SESSION_FILE = Path.home() / ".config/keats/session"
+# Exam candidate number (`hud candidate`): slot lists are keyed by it
+CANDIDATE_FILE = Path.home() / ".config/keats/candidate"
 OUT = Path(__file__).resolve().parent / "out"
 FILES = Path(__file__).resolve().parent / "files"
 DELAY = 0.3  # seconds between API calls
@@ -115,19 +118,8 @@ def safe_name(s):
     return s[:100] or "_"
 
 
-def download_course_files(course, sections):
-    """Mirror a course's files to FILES/<course>/<NN section>/<activity>/<folder path>/<file>.
-
-    A manifest records each file's timemodified/size so unchanged files are skipped.
-    Returns the list of newly downloaded paths.
-    """
-    root = FILES / safe_name(course["shortname"].split()[0])
-    manifest_file = root / ".manifest.json"
-    try:
-        manifest = json.loads(manifest_file.read_text())
-    except (OSError, ValueError):
-        manifest = {}
-    new = []
+def course_files(sections):
+    """(activity, file, path relative to the course's folder) for every file."""
     for i, s in enumerate(sections):
         sec_dir = f"{i:02d} {safe_name(s['name'])}"
         for m in s.get("modules", []):
@@ -136,24 +128,44 @@ def download_course_files(course, sections):
             for f in m.get("contents") or []:
                 if f.get("type") != "file" or not f.get("fileurl"):
                     continue
-                if (f.get("filesize") or 0) > MAX_DOWNLOAD:
-                    continue
                 folder = [safe_name(p) for p in (f.get("filepath") or "/").split("/") if p]
-                rel = Path(sec_dir, safe_name(m["name"]), *folder, safe_name(f["filename"]))
-                stamp = [f.get("timemodified"), f.get("filesize")]
-                dest = root / rel
-                if manifest.get(str(rel)) == stamp and dest.exists():
-                    continue
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                sep = "&" if "?" in f["fileurl"] else "?"
-                try:
-                    urllib.request.urlretrieve(f"{f['fileurl']}{sep}token={TOKEN}", dest)
-                except Exception as e:
-                    print(f"  ! download failed: {rel}: {e}", file=sys.stderr)
-                    continue
-                time.sleep(DELAY)
-                manifest[str(rel)] = stamp
-                new.append(rel)
+                yield m, f, Path(sec_dir, safe_name(m["name"]), *folder, safe_name(f["filename"]))
+
+
+def files_root(course):
+    return FILES / safe_name(course["shortname"].split()[0])
+
+
+def download_course_files(course, sections):
+    """Mirror a course's files to FILES/<course>/<NN section>/<activity>/<folder path>/<file>.
+
+    A manifest records each file's timemodified/size so unchanged files are skipped.
+    Returns the list of newly downloaded paths.
+    """
+    root = files_root(course)
+    manifest_file = root / ".manifest.json"
+    try:
+        manifest = json.loads(manifest_file.read_text())
+    except (OSError, ValueError):
+        manifest = {}
+    new = []
+    for _, f, rel in course_files(sections):
+        if (f.get("filesize") or 0) > MAX_DOWNLOAD:
+            continue
+        stamp = [f.get("timemodified"), f.get("filesize")]
+        dest = root / rel
+        if manifest.get(str(rel)) == stamp and dest.exists():
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        sep = "&" if "?" in f["fileurl"] else "?"
+        try:
+            urllib.request.urlretrieve(f"{f['fileurl']}{sep}token={TOKEN}", dest)
+        except Exception as e:
+            print(f"  ! download failed: {rel}: {e}", file=sys.stderr)
+            continue
+        time.sleep(DELAY)
+        manifest[str(rel)] = stamp
+        new.append(rel)
     root.mkdir(parents=True, exist_ok=True)
     manifest_file.write_text(json.dumps(manifest, indent=1))
     return new
@@ -360,6 +372,77 @@ def assessment_text(sections):
     return "\n\n".join(out)
 
 
+# How far back announcements and replies are read for things to do or attend
+NOTICE_DAYS = 120
+# Q&A replies worth reading for dates; announcements are all read, since there's
+# no telling what a module will call its viva
+REPLY_WORDS = re.compile(
+    r"\b\d{1,2}(st|nd|rd|th)? (of )?(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+    r"|\b(mon|tues|wednes|thurs|fri)day\b|\b\d{1,2}/\d{1,2}\b"
+    r"|\b(viva|oral|demonstration|presentation|exam|class test|deadline|slot)s?\b", re.I)
+# Files that may allocate people to times
+SLOT_FILES = re.compile(r"slot|viva|demonstration|presentation|schedule|allocation|rota\b|sign.?up", re.I)
+# Candidate numbers (AH12345), K-numbers and student numbers
+PERSON_ID = re.compile(r"\b(?:[A-Z]{1,2}\d{5}|[kK]?\d{7,8})\b")
+DAY = re.compile(r"\b(?:mon|tues|wednes|thurs|fri|satur|sun)day,? \d{1,2}(?:st|nd|rd|th)? [a-z]+", re.I)
+
+
+def my_ids(info):
+    """Everything a slot list might identify the user by, upper-cased."""
+    user = info.get("username") or ""
+    ids = {user, user.lstrip("kK")}
+    if CANDIDATE_FILE.exists():
+        ids.add(CANDIDATE_FILE.read_text().strip())
+    return {i.upper() for i in ids if i}
+
+
+def slot_text(course, sections, ids):
+    """Slot lists currently on the course page, cut down to the parts about
+    everyone plus the user's own row. Other people's rows are never kept."""
+    out = []
+    for m, f, rel in course_files(sections):
+        path = files_root(course) / rel
+        if not SLOT_FILES.search(f"{m['name']} {f['filename']}") or not path.exists():
+            continue
+        if path.suffix.lower() == ".pdf":
+            try:
+                text = subprocess.run(["pdftotext", "-layout", str(path), "-"], check=True,
+                                      capture_output=True).stdout.decode("utf-8", "replace")
+            except (OSError, subprocess.CalledProcessError) as e:
+                print(f"  ! can't read {rel}: {e}", file=sys.stderr)
+                continue
+        elif path.suffix.lower() in (".csv", ".txt"):
+            text = path.read_text(errors="replace")
+        else:
+            continue
+        lines = [re.sub(r"\s{2,}", " | ", l.strip()) for l in text.splitlines() if l.strip()]
+        mine = [l for l in lines if ids & {i.upper() for i in PERSON_ID.findall(l)}]
+        shared = list(dict.fromkeys(l for l in lines if not PERSON_ID.search(l)))
+        if len(shared) == len(lines) and "slot" not in f"{m['name']} {f['filename']}".lower():
+            continue  # nobody is allocated anything: slides, most likely
+        part = [f"[slot list] {html.unescape(m['name'])}", "\n".join(shared)[:3000]]
+        if mine:
+            part += ["THE USER'S OWN SLOT:"] + mine
+        elif len(shared) < len(lines):
+            days = ", ".join(dict.fromkeys(d.group(0) for l in lines for d in DAY.finditer(l)))
+            part.append(f"The user's own row was not found. Days with slots: {days or 'not stated'}")
+        out.append("\n".join(part))
+    return out
+
+
+def notice_text(posts, discussions, since):
+    """Every recent announcement in full, and Q&A replies that may hold a date."""
+    out = [f"[announcement, {fmt_ts(ts)}] {html.unescape(name)}\n{text}"
+           for ts, name, text in sorted(posts, reverse=True) if ts >= since]
+    for d in discussions:
+        replies = [p for p in d["posts"] if p["kind"] != "question" and p["time"] >= since
+                   and REPLY_WORDS.search(f"{d['subject']} {p['text']}")]
+        if replies:
+            out.append(f"[forum thread] {d['subject']}\n" + "\n".join(
+                f"{p['kind']} by {p['author']}, {fmt_ts(p['time'])}: {p['text']}" for p in replies))
+    return out
+
+
 def course_label(c):
     code = (c.get("shortname") or "").split(" ")[0]
     if MODULE_CODE.fullmatch(code):
@@ -442,20 +525,25 @@ def main():
 
     # Announcements: modules don't consistently use the "news" type (some are
     # "general" or "blog"), so also match on the forum name.
-    news = []
+    news, posts = [], {}
     forums = try_call("mod_forum_get_forums_by_courses", courseids=ids) or []
     for f in forums:
         if f.get("type") != "news" and "announcement" not in f["name"].lower():
             continue
-        d = try_call("mod_forum_get_forum_discussions", forumid=f["id"], page=0, perpage=5)
-        for disc in (d or {}).get("discussions", []):
+        d = try_call("mod_forum_get_forum_discussions", forumid=f["id"], page=0, perpage=25)
+        for n, disc in enumerate((d or {}).get("discussions", [])):
+            posts.setdefault(f["course"], []).append(
+                (disc.get("created", 0), disc["name"], post_text(disc.get("message"))))
+            if n >= 5:
+                continue
             news.append((disc.get("timemodified") or disc.get("created", 0),
                          names.get(f["course"], "?"), disc["name"],
                          strip_html(disc.get("message")),
                          f"{SITE}/mod/forum/discuss.php?d={disc['discussion']}"))
 
     # Per-course materials
-    overflow_forums, new_files, assessments = [], [], {}
+    overflow_forums, new_files, assessments, slots = [], [], {}, {}
+    ids_of_user = my_ids(info)
     for c in courses:
         print(f"  {c['shortname']}")
         sections = try_call("core_course_get_contents", courseid=c["id"]) or []
@@ -483,6 +571,7 @@ def main():
         if MODULE_CODE.fullmatch(course_label(c)):
             for rel in download_course_files(c, sections):
                 new_files.append((c["fullname"], rel))
+            slots[c["id"]] = slot_text(c, sections, ids_of_user)
 
     # Moodleoverflow Q&A forums (needs a browser session cookie)
     discussions, forum_note = [], None
@@ -499,6 +588,17 @@ def main():
         forum_note = "skipped: session expired - run hud login"
     if forum_note:
         print(f"  ! Q&A forums {forum_note}", file=sys.stderr)
+
+    # Vivas, demonstrations, tests and sign-ups are often only announced, never in
+    # the assessment tables, so notices are added to the text deadlines are read from.
+    for c in courses:
+        parts = slots.get(c["id"], []) + notice_text(
+            posts.get(c["id"], []), [d for d in discussions if d["course"] == c["fullname"]],
+            now - NOTICE_DAYS * 86400)
+        if parts:
+            entry = assessments.setdefault(
+                course_label(c), {"url": f"{SITE}/course/view.php?id={c['id']}", "text": ""})
+            entry["text"] += "\n\n## Notices\n" + "\n\n".join(parts)
 
     # Summary
     L = [f"# KEATS summary - generated {fmt_ts(now)}", "", "## Courses"]

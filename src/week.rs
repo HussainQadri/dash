@@ -81,8 +81,9 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     let modules = modules(app);
     let mut picked = None;
 
-    // Day names, then a strip of deadlines and all-day events per day.
-    let due: Vec<&Item> = app.data.sections[0].iter().filter(|i| i.due.is_some_and(|d| d >= start && d < days[6] + 86400)).collect();
+    // Day names, then a strip of deadlines and all-day events per day. Exams from
+    // the timetable already have a block in the grid.
+    let due: Vec<&Item> = app.data.sections[0].iter().filter(|i| !i.id.starts_with("cal:")).filter(|i| i.due.is_some_and(|d| d >= start && d < days[6] + 86400)).collect();
     let mut strip: Vec<Vec<Line>> = vec![Vec::new(); shown];
     for (d, &day) in days.iter().take(shown).enumerate() {
         let today = days_from_today(day) == 0;

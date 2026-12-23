@@ -168,22 +168,36 @@ fn event(p: &Props, source: &str, start: i64, end: i64, all_day: bool) -> CalEve
     let desc = strip_html(&unescape(value(p, "DESCRIPTION").unwrap_or("")));
     let field = |key: &str| desc.lines().find_map(|l| l.strip_prefix(key)).map(|v| v.trim().to_string());
     let timetable = field("Event type:").is_some();
-    let code = summary.split([' ', '/']).next().filter(|c| is_module_code(c));
+    let code = summary.split([' ', '/', '-']).next().filter(|c| is_module_code(c));
+    // Exams have a seat instead of a description or staff.
+    let seat = field("Seat:").filter(|s| !s.is_empty()).map(|s| format!("seat {s}"));
     CalEvent {
         source: source.to_string(),
         uid: value(p, "UID").unwrap_or_default().to_string(),
         org: code.unwrap_or(source).to_string(),
         kind: field("Event type:").unwrap_or_default(),
-        title: field("Description:").unwrap_or(summary),
+        title: field("Description:").or_else(|| exam_title(&summary)).unwrap_or(summary),
         location: unescape(value(p, "LOCATION").unwrap_or("")).trim().to_string(),
         note: match timetable {
-            true => field("Staff:").unwrap_or_default(),
+            true => field("Staff:").or(seat).unwrap_or_default(),
             false => desc.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string(),
         },
         start,
         end,
         all_day,
     }
+}
+
+/// "5CCS2FC2-002-P1-2026/7-Foundations Of Computing 2-01" -> "Foundations Of Computing 2":
+/// the part between the academic year and the trailing sitting number.
+fn exam_title(summary: &str) -> Option<String> {
+    let (_, rest) = summary.split_once('/')?;
+    let (year, rest) = rest.split_once('-')?;
+    let title = match rest.rsplit_once('-') {
+        Some((t, n)) if n.bytes().all(|b| b.is_ascii_digit()) => t,
+        _ => rest,
+    };
+    (year.bytes().all(|b| b.is_ascii_digit()) && !title.is_empty()).then(|| title.trim().to_string())
 }
 
 /// Google descriptions can be HTML: keep line breaks, drop tags.
@@ -206,4 +220,25 @@ fn strip_html(s: &str) -> String {
 fn is_module_code(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() >= 6 && b[0].is_ascii_digit() && b.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exam_event() {
+        let ics = "BEGIN:VEVENT\r\nDESCRIPTION:Event type: Examination\\nLocation: Main Hall\\nSeat: BLUE A01\t\\n\\n\r\nDTSTART:20270105T090000Z\r\nDTEND:20270105T110000Z\r\nLOCATION:Main Hall\r\nSUMMARY:5CCS2FC2-002-P1-2026/7-Foundations Of Computing 2-01\r\nUID:x\r\nEND:VEVENT\r\n";
+        let e = &parse(ics, "kcl", 0, i64::MAX)[0];
+        assert_eq!((e.org.as_str(), e.title.as_str(), e.note.as_str()), ("5CCS2FC2", "Foundations Of Computing 2", "seat BLUE A01"));
+        assert_eq!(e.assessment(), Some("exam"));
+    }
+
+    #[test]
+    fn lecture_event_unchanged() {
+        let ics = "BEGIN:VEVENT\nDESCRIPTION:Event type: Practical\\nDescription: Introduction to Robotics\\nStaff: Canal\\, Gerard\nDTSTART:20261207T110000Z\nSUMMARY:5CCS2ITR INTRODUCTION TO SEM1 000001/Prac/02\nUID:y\nEND:VEVENT\n";
+        let e = &parse(ics, "kcl", 0, i64::MAX)[0];
+        assert_eq!((e.org.as_str(), e.title.as_str(), e.note.as_str()), ("5CCS2ITR", "Introduction to Robotics", "Canal, Gerard"));
+        assert_eq!(e.assessment(), None);
+    }
 }

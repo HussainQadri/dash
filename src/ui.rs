@@ -30,6 +30,7 @@ pub mod icon {
     pub const LINK: &str = "󰌷";
     pub const ASK: &str = "󰭹";
     pub const COPY: &str = "󰆏";
+    pub const EXAM: &str = "󰏫";
 }
 
 /// Pad or cut to exactly `w` columns (every glyph used here is one cell wide).
@@ -65,6 +66,9 @@ fn countdown(i: &Item) -> Span<'static> {
     }
     let Some(due) = i.due else { return Span::styled("    — ", FAINT) };
     let d = due - now();
+    if d < 0 && i.attend() {
+        return Span::styled("  now ", Style::new().fg(BG).bg(RED).bold());
+    }
     let text = format!(" {:>4} ", if d < 0 { format!("-{}", span_text(d)) } else { span_text(d) });
     if d < 0 && i.pending && let Some(g) = glitch(&i.id) {
         return Span::styled(g.apply(&text), Style::new().fg(g.color).bold());
@@ -117,7 +121,7 @@ fn bucket(i: &Item) -> &'static str {
     }
     match i.due {
         None => "no date",
-        Some(d) if d < now() => "overdue",
+        Some(d) if d < now() && !i.attend() => "overdue",
         Some(d) => match days_from_today(d) {
             0 => "today",
             1 => "tomorrow",
@@ -130,9 +134,10 @@ fn bucket(i: &Item) -> &'static str {
 fn kind_icon(i: &Item) -> &'static str {
     match i.tag.as_str() {
         "OA" => icon::CODE,
-        "interview" => icon::VOICE,
+        "interview" | "viva" | "presentation" => icon::VOICE,
+        "exam" | "test" => icon::EXAM,
         "assessment" | "quiz" => icon::CHECK,
-        "assign" | "coursework" => icon::TASK,
+        "assign" | "coursework" | "task" | "demo" => icon::TASK,
         _ => icon::CAL,
     }
 }
@@ -504,7 +509,7 @@ fn details(f: &mut Frame, app: &App, area: Rect) {
             let rel = if d < now() { format!("{} ago", span_text(d - now())) } else { format!("in {}", span_text(d - now())) };
             meta.extend([
                 sep(),
-                Span::styled(format!("due {}  ", local(d, "%a %d %b %H:%M").to_lowercase()), FG),
+                Span::styled(format!("{}{}  ", if i.attend() { "" } else { "due " }, local(d, "%a %d %b %H:%M").to_lowercase()), FG),
                 Span::styled(rel, Style::new().fg(if i.pending { urgency(d) } else { DIM }).bold()),
             ]);
         }

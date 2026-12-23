@@ -14,7 +14,7 @@ const KEATS_SCRIPT: &str = include_str!("../keats/keats.py");
 const GMAIL_PROMPT: &str = include_str!("../prompts/gmail.md");
 const GMAIL_SCHEMA: &str = r#"{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["thread_id","company","kind","title","status"],"properties":{"thread_id":{"type":"string"},"company":{"type":"string"},"kind":{"enum":["OA","assessment","interview"]},"title":{"type":"string"},"deadline":{"type":["string","null"]},"url":{"type":["string","null"]},"status":{"enum":["pending","done","rejected"]}}}}}}"#;
 const COURSEWORK_PROMPT: &str = include_str!("../prompts/coursework.md");
-const COURSEWORK_SCHEMA: &str = r#"{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["module","title"],"properties":{"module":{"type":"string"},"title":{"type":"string"},"weight":{"type":["string","null"]},"due":{"type":["string","null"]},"note":{"type":["string","null"]}}}}}}"#;
+const COURSEWORK_SCHEMA: &str = r#"{"type":"object","required":["items"],"properties":{"items":{"type":"array","items":{"type":"object","required":["module","kind","title"],"properties":{"module":{"type":"string"},"kind":{"enum":["coursework","task","viva","demo","presentation","test","exam","session"]},"title":{"type":"string"},"weight":{"type":["string","null"]},"due":{"type":["string","null"]},"note":{"type":["string","null"]}}}}}}"#;
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub fn lock_held() -> bool {
@@ -136,6 +136,13 @@ fn coursework_job() -> Result<(), String> {
         .iter()
         .map(|(code, m)| format!("# {code}\n{}\n", m["text"].as_str().unwrap_or("")))
         .collect();
+    // Titles are part of an item's id, so a dismissed one must keep its name.
+    let known: Vec<Value> = saved
+        .items
+        .iter()
+        .map(|i| serde_json::json!({"module": i.module, "kind": i.kind, "title": i.title}))
+        .collect();
+    let known = serde_json::to_string(&known).unwrap_or_default();
     let now = now();
     let year: i32 = local(now, "%Y").parse().unwrap_or(2026);
     let start = if local(now, "%m").parse::<u32>().unwrap_or(9) >= 9 { year } else { year - 1 };
@@ -143,6 +150,7 @@ fn coursework_job() -> Result<(), String> {
         .replace("{today}", &local(now, "%Y-%m-%d"))
         .replace("{y1}", &start.to_string())
         .replace("{y2}", &(start + 1).to_string())
+        .replace("{known}", &known)
         .replace("{text}", &text);
 
     let reply = claude(&prompt, COURSEWORK_SCHEMA, &[])?;

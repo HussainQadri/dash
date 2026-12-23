@@ -30,6 +30,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Some("candidate") => {
+            if let Err(e) = login::candidate(std::env::args().nth(2).as_deref()) {
+                eprintln!("dash: {e}");
+                std::process::exit(1);
+            }
+        }
         Some("ask") => {
             let question = std::env::args().skip(2).collect::<Vec<_>>().join(" ");
             if let Err(e) = ask::cli(&question) {
@@ -38,7 +44,7 @@ fn main() {
             }
         }
         Some(_) => {
-            eprintln!("usage: hud [sync|login|ask [question]]");
+            eprintln!("usage: hud [sync|login|candidate <number>|ask [question]]");
             std::process::exit(2);
         }
     }

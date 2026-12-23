@@ -1,4 +1,4 @@
-use crate::model::{calendars_config, keats_token, now};
+use crate::model::{calendars_config, keats_candidate, keats_token, now};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use std::fs::{self, OpenOptions};
@@ -68,6 +68,19 @@ fn login() -> io::Result<()> {
         let _ = fs::remove_dir_all(profile);
     }
     result
+}
+
+/// `hud candidate AH12345`: viva and demonstration slots are listed by exam
+/// candidate number, which no KEATS or timetable feed gives, so it's saved once.
+pub fn candidate(number: Option<&str>) -> io::Result<()> {
+    let number = number.unwrap_or_default().trim().to_uppercase();
+    let letters = number.bytes().take_while(u8::is_ascii_uppercase).count();
+    if !(1..=2).contains(&letters) || number.len() != letters + 5 || !number.bytes().skip(letters).all(|b| b.is_ascii_digit()) {
+        return Err(io::Error::other("usage: hud candidate <number>, e.g. AH12345 (Student Records > My Personal Details)"));
+    }
+    write_private(&keats_candidate(), &number)?;
+    println!("Saved. The next sync looks for {number} in viva and demonstration slot lists.");
+    Ok(())
 }
 
 fn wait_for_token(before: Option<SystemTime>) -> io::Result<()> {

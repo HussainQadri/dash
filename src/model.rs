@@ -31,6 +31,10 @@ pub fn keats_token() -> PathBuf {
     home().join(".config/keats/token")
 }
 
+pub fn keats_candidate() -> PathBuf {
+    home().join(".config/keats/candidate")
+}
+
 pub fn keats_items() -> PathBuf {
     data_dir().join("out/items.json")
 }
@@ -157,6 +161,11 @@ impl Item {
         format!("{}:{}", if self.gmail { "gmail" } else { "keats" }, self.id)
     }
 
+    /// Something to turn up to at `due` (an exam, a viva) rather than hand in by then.
+    pub fn attend(&self) -> bool {
+        matches!(self.tag.as_str(), "exam" | "viva" | "demo" | "presentation" | "test" | "session")
+    }
+
     /// A tracked Gmail task that a sync found done, shown for a day so it doesn't just vanish.
     pub fn email_done(&self) -> bool {
         self.gmail && !self.pending
@@ -215,6 +224,9 @@ impl GmailItem {
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct CourseworkItem {
     pub module: String,
+    /// "coursework", "task", or something to attend: "viva", "demo", "test", ...
+    #[serde(default)]
+    pub kind: String,
     pub title: String,
     #[serde(default)]
     pub weight: Option<String>,
@@ -228,14 +240,19 @@ pub struct CourseworkItem {
 
 impl CourseworkItem {
     fn to_item(&self) -> Item {
-        let title = match &self.weight {
+        let tag = if self.kind.is_empty() { "coursework" } else { &self.kind };
+        let mut title = match &self.weight {
             Some(w) => format!("{} ({w})", self.title),
             None => self.title.clone(),
         };
-        Item {
+        // Without a slot, the note says when it might be or how to find out.
+        if let (true, None, Some(n)) = (tag != "coursework", &self.due, &self.note) {
+            title += &format!(" · {n}");
+        }
+        let item = Item {
             id: format!("cw:{}:{}", self.module, self.title),
             section: "due".into(),
-            tag: "coursework".into(),
+            tag: tag.into(),
             org: self.module.clone(),
             title,
             due: self.due.as_deref().and_then(parse_deadline),
@@ -243,6 +260,12 @@ impl CourseworkItem {
             note: self.note.clone().unwrap_or_default(),
             pending: true,
             ..Default::default()
+        };
+        match item.attend() {
+            // Dismissing "date not announced" mustn't hide the slot once there is
+            // one, nor a dismissed slot its new time.
+            true => Item { id: format!("{}:{}", item.id, self.due.as_deref().unwrap_or("tbd")), ..item },
+            false => item,
         }
     }
 }
@@ -262,6 +285,34 @@ pub struct CalEvent {
     pub start: i64,
     pub end: i64,
     pub all_day: bool,
+}
+
+impl CalEvent {
+    /// "exam" or "viva" if the timetable says this is one.
+    pub fn assessment(&self) -> Option<&'static str> {
+        let kind = self.kind.to_lowercase();
+        match () {
+            _ if kind.contains("viva") => Some("viva"),
+            _ if kind.contains("exam") || kind.contains("test") => Some("exam"),
+            _ => None,
+        }
+    }
+
+    fn to_item(&self, tag: &str, url: String) -> Item {
+        let note: Vec<&str> = [self.location.as_str(), self.note.as_str()].into_iter().filter(|s| !s.is_empty()).collect();
+        Item {
+            id: format!("cal:{}:{}", self.uid, self.start),
+            section: "due".into(),
+            tag: tag.into(),
+            org: self.org.clone(),
+            title: format!("{} {tag}", self.title),
+            due: Some(self.start),
+            url,
+            note: note.join(" · "),
+            pending: true,
+            ..Default::default()
+        }
+    }
 }
 
 /// Extracted deadlines plus the exact text they came from (to skip re-extraction).
@@ -339,10 +390,25 @@ impl Data {
         let coursework: Coursework = read_json(&coursework_file());
         let mut events: Vec<CalEvent> = read_json(&calendar_file());
         events.sort_by_key(|e| (e.start, e.end));
+        let page = |module: &str| coursework.items.iter().find(|c| c.module == module).map(|c| c.url.clone()).unwrap_or_default();
+        let sittings: Vec<Item> = events
+            .iter()
+            .filter(|e| e.end > now)
+            .filter_map(|e| Some(e.to_item(e.assessment()?, page(&e.org))))
+            .collect();
+        // The same exam or viva can also be announced on KEATS; the timetable wins.
+        let same_day = |a: Option<i64>, b: Option<i64>| a.zip(b).is_some_and(|(a, b)| days_from_today(a) == days_from_today(b));
+        let extracted: Vec<Item> = coursework
+            .items
+            .iter()
+            .map(CourseworkItem::to_item)
+            .filter(|c| !(c.attend() && sittings.iter().any(|s| s.org == c.org && (s.due == c.due || (s.tag == c.tag && same_day(s.due, c.due))))))
+            .collect();
         let items = keats
             .items
             .into_iter()
-            .chain(coursework.items.iter().map(CourseworkItem::to_item))
+            .chain(extracted)
+            .chain(sittings)
             .chain(
                 gmail
                     .iter()
@@ -355,6 +421,8 @@ impl Data {
         for item in items.filter(|i| !done.contains(&i.key())) {
             keys.insert(item.key());
             let idx = match item.section.as_str() {
+                // Timetabled ones leave when they end (above); the rest an hour after they start.
+                "due" if item.attend() && !item.id.starts_with("cal:") && item.due.is_some_and(|d| d < now - 3600) => continue,
                 "due" if item.email_done() || item.due.is_none_or(|d| d >= now - 86400) => 0,
                 "news" if item.when.unwrap_or(0) >= now - RECENT_DAYS * 86400 => 1,
                 "forum" if item.when.unwrap_or(0) >= now - RECENT_DAYS * 86400 => 2,

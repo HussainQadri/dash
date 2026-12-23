@@ -6,6 +6,7 @@ A terminal dashboard (Rust + [ratatui](https://ratatui.rs)) for what needs doing
 hud          open the dashboard
 hud sync     refresh all sources headlessly (e.g. once after login)
 hud login    set up calendars (first time) and sign in to KEATS
+hud candidate AH12345   save your exam candidate number, to find your viva slots
 hud ask …    ask a question about your modules (no question: interactive Claude Code)
 ```
 
@@ -19,6 +20,8 @@ In the calendar: `h`/`l` previous/next week · `t` this week · `j`/`k` pick an 
 
 - **KEATS** runs `keats/keats.py` (built into the binary, written to `~/.local/share/dash/keats.py` on sync), which reads the Moodle web service API and writes `out/items.json` and `assessments.json` next to itself.
 - **Coursework deadlines** aren't Moodle events: modules state them as free text in their assessment tables, each in its own format. `hud sync` has Claude read that text (`prompts/coursework.md`) and caches the result until the text changes.
+- **Exams** in the timetable feed appear under due soon with their room and seat, and leave when they finish.
+- **Vivas, demos, tests and other things to turn up for** are often only announced, so the deadline step also reads every announcement from the last 120 days (modules and noticeboards), Q&A replies that mention a date or an assessment, and slot lists (PDF, CSV or text). Slot lists are usually keyed by exam candidate number, which no feed includes: save yours once with `hud candidate <number>`. Only your own row is kept from a list, and reading PDFs needs `pdftotext` (poppler). Until a date is known the item says why.
 - **Calendars** are iCal feeds listed in `~/.config/dash/calendars`, one `name url` per line (keep it out of git; the links are secret). `hud login` asks for them the first time and checks each one loads. The KCL timetable's own feed (MyTimetable → Subscribe → Manual subscription) is read directly rather than through Google, which only refreshes subscriptions about once a day; personal Google calendars use their *Secret address in iCal format*. An event that appears in two feeds is shown once, from the first listed.
 
   ```
